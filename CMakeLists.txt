@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(LogiBattery VERSION 0.5.0 LANGUAGES CXX RC)
+project(LogiBattery VERSION 0.5.1 LANGUAGES CXX RC)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Use MSVC and the Windows SDK for x64.")
@@ -23,6 +23,7 @@ add_executable(LogiBattery WIN32
     src/main.cpp src/battery.cpp src/battery.h
     src/hid_reader.cpp src/hid_reader.h src/tray_view.cpp src/tray_view.h
     resources/app.rc resources/battery.ico)
+set_target_properties(LogiBattery PROPERTIES OUTPUT_NAME "LogiBattery-Q104")
 target_include_directories(LogiBattery PRIVATE src resources "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_definitions(LogiBattery PRIVATE
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
