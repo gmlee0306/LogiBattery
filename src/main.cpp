@@ -3,6 +3,8 @@
 #include "tray_view.h"
 #include <shellapi.h>
 #include <dbt.h>
+#include <setupapi.h>
+#include <devpkey.h>
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -26,6 +28,68 @@ constexpr UINT separate_command = 106;
 constexpr UINT offline_command = 107;
 constexpr UINT interval_command = 200;
 constexpr DWORD intervals[] = {30, 60, 120, 300};
+
+// Windows Bluetooth 배터리 속성 키 (Bluetooth 및 장치 화면에 표시되는 % 값)
+constexpr DEVPROPKEY kBatteryLevelKey = {
+    {0x104EA319, 0x6EE2, 0x4701, {0xBD, 0x47, 0x8D, 0xDB, 0xF4, 0x25, 0xBB, 0xE5}}, 2
+};
+
+logibattery::Level percent_to_level(int p) {
+    if (p < 0) return logibattery::Level::unknown;
+    if (p <= 5) return logibattery::Level::critical;
+    if (p <= 20) return logibattery::Level::low;
+    if (p <= 80) return logibattery::Level::good;
+    return logibattery::Level::full;
+}
+
+void append_bluetooth_devices(logibattery::Snapshot& snapshot) {
+    HDEVINFO devs = SetupDiGetClassDevsW(nullptr, L"BTHENUM", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (devs == INVALID_HANDLE_VALUE) {
+        devs = SetupDiGetClassDevsW(nullptr, nullptr, nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    }
+    if (devs == INVALID_HANDLE_VALUE) return;
+
+    SP_DEVINFO_DATA info{};
+    info.cbSize = sizeof(info);
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(devs, i, &info); ++i) {
+        DEVPROPTYPE type = 0;
+        BYTE level_val = 0;
+        DWORD required = 0;
+        if (!SetupDiGetDevicePropertyW(devs, &info, &kBatteryLevelKey, &type,
+                &level_val, sizeof(level_val), &required, 0)) {
+            continue;
+        }
+        if (type != DEVPROP_TYPE_BYTE || level_val > 100) continue;
+
+        wchar_t name_buf[256]{};
+        if (!SetupDiGetDevicePropertyW(devs, &info, &DEVPKEY_Device_FriendlyName, &type,
+                reinterpret_cast<BYTE*>(name_buf), sizeof(name_buf), &required, 0)) {
+            if (!SetupDiGetDevicePropertyW(devs, &info, &DEVPKEY_Device_DeviceDesc, &type,
+                    reinterpret_cast<BYTE*>(name_buf), sizeof(name_buf), &required, 0)) {
+                continue;
+            }
+        }
+        std::wstring dev_name(name_buf);
+        // Q104 BT1 이름 포함 기기만 추가
+        if (dev_name.find(L"Q104") == std::wstring::npos) continue;
+
+        logibattery::Reading r;
+        r.key = L"bt:" + dev_name;
+        r.name = dev_name;
+        r.available = true;
+        r.connection = L"Bluetooth";
+        r.error.clear();
+        r.battery.percent = static_cast<int>(level_val);
+        r.battery.level = percent_to_level(r.battery.percent);
+        r.battery.charge = logibattery::Charge::discharging;
+        GetLocalTime(&r.checked);
+
+        const bool dup = std::any_of(snapshot.devices.begin(), snapshot.devices.end(),
+            [&](const logibattery::Reading& e) { return e.key == r.key; });
+        if (!dup) snapshot.devices.push_back(std::move(r));
+    }
+    SetupDiDestroyDeviceInfoList(devs);
+}
 
 DWORD read_setting(const wchar_t* name, DWORD fallback) {
     DWORD value = fallback;
@@ -67,7 +131,6 @@ void report_error(HWND window, const wchar_t* action, DWORD code) {
     MessageBoxW(window, text.c_str(), L"LogiBattery", MB_OK | MB_ICONERROR);
 }
 
-// Draw directly into a 32-bit ARGB bitmap: no image assets or graphics framework.
 HICON make_icon(const logibattery::Reading& reading) {
     const int size = std::max(32, GetSystemMetrics(SM_CXSMICON));
     BITMAPINFO info{};
@@ -82,7 +145,6 @@ HICON make_icon(const logibattery::Reading& reading) {
     if (!color) return nullptr;
     const HBITMAP mask = CreateBitmap(size, size, 1, 1, nullptr);
     if (!mask) { DeleteObject(color); return nullptr; }
-    // Alpha controls transparency; initialize the legacy AND mask as well.
     const HDC dc = CreateCompatibleDC(nullptr);
     const auto old = SelectObject(dc, mask);
     PatBlt(dc, 0, 0, size, size, BLACKNESS);
@@ -133,9 +195,6 @@ HICON make_icon(const logibattery::Reading& reading) {
     return icon;
 }
 
-// Window, tray icons and snapshots are owned by the UI thread. The reader
-// worker publishes only pending under mutex, then posts reading_message.
-// Cancellation events stop I/O before shutdown joins the worker.
 struct App {
     HWND window = nullptr;
     logibattery::Handle stop{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
@@ -233,7 +292,10 @@ struct App {
                 if (WaitForSingleObject(stop.get(), 0) == WAIT_OBJECT_0) break;
                 if (!suspended.load()) {
                     logibattery::Snapshot reading;
-                    try { reading = logibattery::read_batteries(cancel.get()); }
+                    try {
+                        reading = logibattery::read_batteries(cancel.get());
+                        append_bluetooth_devices(reading);
+                    }
                     catch (...) { /* Publish an empty snapshot after a failed poll. */ }
                     if (!suspended.load() && WaitForSingleObject(stop.get(), 0) != WAIT_OBJECT_0) {
                         { std::lock_guard<std::mutex> guard(mutex); pending = std::move(reading); }
@@ -295,7 +357,6 @@ struct App {
         bool listed = false;
         for (const auto& reading : logibattery::visible_devices(snapshot, show_offline)) {
             auto summary = logibattery::device_summary(reading);
-            // Escape menu accelerator markers in names supplied by devices.
             for (std::size_t pos = 0; (pos = summary.find(L'&', pos)) != std::wstring::npos; pos += 2)
                 summary.insert(pos, 1, L'&');
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, summary.c_str());
@@ -420,8 +481,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     type.hInstance = instance;
     type.lpszClassName = window_class;
     if (!RegisterClassW(&type)) return 2;
-    // A hidden top-level window, rather than HWND_MESSAGE, receives Explorer's
-    // TaskbarCreated broadcast and Windows power notifications.
     if (!CreateWindowExW(WS_EX_TOOLWINDOW, window_class, L"LogiBattery", WS_OVERLAPPED,
         0, 0, 0, 0, nullptr, nullptr, instance, &app)) return 2;
     DEV_BROADCAST_DEVICEINTERFACE_W filter{};
