@@ -43,7 +43,8 @@ logibattery::Level percent_to_level(int p) {
 }
 
 void append_bluetooth_devices(logibattery::Snapshot& snapshot) {
-    HDEVINFO devs = SetupDiGetClassDevsW(nullptr, L"BTHENUM", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    // Q104 BT1은 BTHLE(Bluetooth Low Energy) 장치로 등록됨
+    HDEVINFO devs = SetupDiGetClassDevsW(nullptr, L"BTHLE", nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
     if (devs == INVALID_HANDLE_VALUE) {
         devs = SetupDiGetClassDevsW(nullptr, nullptr, nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
     }
@@ -53,13 +54,22 @@ void append_bluetooth_devices(logibattery::Snapshot& snapshot) {
     info.cbSize = sizeof(info);
     for (DWORD i = 0; SetupDiEnumDeviceInfo(devs, i, &info); ++i) {
         DEVPROPTYPE type = 0;
-        BYTE level_val = 0;
+        BYTE raw_val[16]{};
         DWORD required = 0;
         if (!SetupDiGetDevicePropertyW(devs, &info, &kBatteryLevelKey, &type,
-                &level_val, sizeof(level_val), &required, 0)) {
+                raw_val, sizeof(raw_val), &required, 0)) {
             continue;
         }
-        if (type != DEVPROP_TYPE_BYTE || level_val > 100) continue;
+
+        int percent = -1;
+        if (type == DEVPROP_TYPE_BYTE && required >= 1) {
+            percent = static_cast<int>(raw_val[0]);
+        } else if (type == DEVPROP_TYPE_UINT32 && required >= 4) {
+            percent = static_cast<int>(*reinterpret_cast<DWORD*>(raw_val));
+        } else {
+            continue;
+        }
+        if (percent < 0 || percent > 100) continue;
 
         wchar_t name_buf[256]{};
         if (!SetupDiGetDevicePropertyW(devs, &info, &DEVPKEY_Device_FriendlyName, &type,
@@ -69,18 +79,18 @@ void append_bluetooth_devices(logibattery::Snapshot& snapshot) {
                 continue;
             }
         }
+
         std::wstring dev_name(name_buf);
-        // Q104 BT1 이름 포함 기기만 추가
         if (dev_name.find(L"Q104") == std::wstring::npos) continue;
 
         logibattery::Reading r;
         r.key = L"bt:" + dev_name;
         r.name = dev_name;
         r.available = true;
-        r.connection = L"Bluetooth";
+        r.connection = L"Bluetooth LE";
         r.error.clear();
-        r.battery.percent = static_cast<int>(level_val);
-        r.battery.level = percent_to_level(r.battery.percent);
+        r.battery.percent = percent;
+        r.battery.level = percent_to_level(percent);
         r.battery.charge = logibattery::Charge::discharging;
         GetLocalTime(&r.checked);
 
