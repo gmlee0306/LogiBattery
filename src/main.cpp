@@ -34,6 +34,11 @@ constexpr DEVPROPKEY kBatteryLevelKey = {
     {0x104EA319, 0x6EE2, 0x4701, {0xBD, 0x47, 0x8D, 0xDB, 0xF4, 0x25, 0xBB, 0xE5}}, 2
 };
 
+// Bluetooth 기기 실제 연결 여부 확인용 속성 키 (DEVPKEY_Device_IsConnected)
+constexpr DEVPROPKEY kIsConnectedKey = {
+    {0x83DA6326, 0x97A6, 0x4088, {0x94, 0x53, 0xA1, 0x92, 0x3F, 0x57, 0x3B, 0x29}}, 15
+};
+
 logibattery::Level percent_to_level(int p) {
     if (p < 0) return logibattery::Level::unknown;
     if (p <= 5) return logibattery::Level::critical;
@@ -54,8 +59,17 @@ void append_bluetooth_devices(logibattery::Snapshot& snapshot) {
     info.cbSize = sizeof(info);
     for (DWORD i = 0; SetupDiEnumDeviceInfo(devs, i, &info); ++i) {
         DEVPROPTYPE type = 0;
-        BYTE raw_val[16]{};
         DWORD required = 0;
+
+        // 1. 실제 연결 상태 확인: 연결되지 않았으면 건너뜀
+        DEVPROP_BOOLEAN is_connected = DEVPROP_FALSE;
+        if (SetupDiGetDevicePropertyW(devs, &info, &kIsConnectedKey, &type,
+                reinterpret_cast<BYTE*>(&is_connected), sizeof(is_connected), &required, 0)) {
+            if (is_connected != DEVPROP_TRUE) continue;
+        }
+
+        // 2. 배터리 잔량 조회
+        BYTE raw_val[16]{};
         if (!SetupDiGetDevicePropertyW(devs, &info, &kBatteryLevelKey, &type,
                 raw_val, sizeof(raw_val), &required, 0)) {
             continue;
@@ -71,6 +85,7 @@ void append_bluetooth_devices(logibattery::Snapshot& snapshot) {
         }
         if (percent < 0 || percent > 100) continue;
 
+        // 3. 장치 이름 확인
         wchar_t name_buf[256]{};
         if (!SetupDiGetDevicePropertyW(devs, &info, &DEVPKEY_Device_FriendlyName, &type,
                 reinterpret_cast<BYTE*>(name_buf), sizeof(name_buf), &required, 0)) {
